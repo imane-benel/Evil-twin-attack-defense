@@ -1,0 +1,1461 @@
+#!/usr/bin/env python3
+"""
+Wi-Fi Attack Detection with AI for Kali Linux
+
+A lightweight tool that:
+1. Puts your Wi-Fi adapter in monitor mode
+2. Detects rogue access points (evil twins)
+3. Monitors for deauthentication attacks
+4. Uses machine learning and pattern detection to identify suspicious behavior
+5. Displays findings in a web dashboard
+6. Learns from previous detections to improve accuracy
+
+For Kali Linux with minimal dependencies.
+
+Requirements:
+- Python 3
+- python3-scapy (sudo apt install python3-scapy)
+- python3-flask (sudo apt install python3-flask)
+- python3-numpy (sudo apt install python3-numpy)
+- python3-scikit-learn (sudo apt install python3-scikit-learn)
+- python3-joblib (sudo apt install python3-joblib)
+
+Run: sudo python3 wifi_defense_kali.py
+"""
+
+import os
+import sys
+import subprocess
+import threading
+import time
+import logging
+import re
+import signal
+import json
+import pickle
+from datetime import datetime
+from collections import defaultdict, Counter
+
+from scapy.all import *
+from flask import Flask, render_template_string, jsonify, request
+import numpy as np
+
+try:
+    from sklearn.ensemble import RandomForestClassifier
+    from sklearn.preprocessing import StandardScaler
+    import joblib
+    AI_AVAILABLE = True
+except ImportError:
+    logging.warning("scikit-learn not available. AI features will be disabled.")
+    AI_AVAILABLE = False
+
+# Setup logging
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+logger = logging.getLogger('wifi_defense')
+
+# Global variables
+interface = None
+ap_data = {}
+deauth_events = []
+known_networks = {}
+ap_history = defaultdict(list)
+active_monitoring = False
+suspicious_activity = []
+app = Flask(__name__)
+
+# AI Model variables
+model = None
+scaler = None
+MODEL_FILE = "wifi_defense_model.joblib"
+SCALER_FILE = "wifi_defense_scaler.joblib"
+TRAINING_DATA_FILE = "wifi_defense_training_data.json"
+training_data = {"features": [], "labels": []}
+false_positives = set()
+confirmed_attacks = set()
+
+# NETWORK MONITORING FUNCTIONS
+def get_wireless_interfaces():
+    """Get list of wireless interfaces"""
+    interfaces = []
+    try:
+        output = subprocess.check_output(["iwconfig"], stderr=subprocess.STDOUT).decode()
+        for line in output.split('\n'):
+            if 'IEEE 802.11' in line:
+                interface = line.split()[0]
+                interfaces.append(interface)
+    except:
+        pass
+    return interfaces
+
+def set_monitor_mode(iface):
+    """Set interface to monitor mode"""
+    try:
+        subprocess.call(["ifconfig", iface, "down"])
+        subprocess.call(["iwconfig", iface, "mode", "monitor"])
+        subprocess.call(["ifconfig", iface, "up"])
+        logger.info(f"Set {iface} to monitor mode")
+        return True
+    except Exception as e:
+        logger.error(f"Failed to set monitor mode: {e}")
+        return False
+
+def restore_managed_mode(iface):
+    """Restore interface to managed mode"""
+    try:
+        subprocess.call(["ifconfig", iface, "down"])
+        subprocess.call(["iwconfig", iface, "mode", "managed"])
+        subprocess.call(["ifconfig", iface, "up"])
+        logger.info(f"Restored {iface} to managed mode")
+        return True
+    except Exception as e:
+        logger.error(f"Failed to restore managed mode: {e}")
+        return False
+
+def channel_hopper(iface):
+    """Hop between channels to scan all frequencies"""
+    global active_monitoring
+    
+    while active_monitoring:
+        for channel in range(1, 14):
+            if not active_monitoring:
+                break
+            try:
+                subprocess.call(["iwconfig", iface, "channel", str(channel)], 
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                time.sleep(0.3)
+            except:
+                pass
+
+def load_known_networks(filename="known_networks.txt"):
+    """Load trusted networks from file"""
+    networks = {}
+    try:
+        with open(filename, 'r') as f:
+            for line in f:
+                if line.strip() and not line.startswith('#'):
+                    parts = line.strip().split(',')
+                    if len(parts) >= 2:
+                        ssid = parts[0].strip()
+                        bssid = parts[1].strip().lower()
+                        networks[ssid] = {'bssid': bssid}
+        logger.info(f"Loaded {len(networks)} known networks")
+    except FileNotFoundError:
+        logger.info("No known networks file found")
+    return networks
+
+def save_known_networks(filename="known_networks.txt"):
+    """Save trusted networks to file"""
+    global known_networks
+    try:
+        with open(filename, 'w') as f:
+            f.write("# SSID, BSSID\n")
+            for ssid, data in known_networks.items():
+                f.write(f"{ssid},{data['bssid']}\n")
+        logger.info(f"Saved {len(known_networks)} known networks")
+    except Exception as e:
+        logger.error(f"Failed to save networks: {e}")
+
+def detect_channel_anomalies():
+    """Detect networks that change channels frequently"""
+    global ap_history, suspicious_activity
+    
+    for bssid, history in ap_history.items():
+        if len(history) < 3:
+            continue
+            
+        # Check for channel hopping
+        channels = [h['channel'] for h in history[-10:]]  # Last 10 observations
+        unique_channels = set(channels)
+        
+        if len(unique_channels) > 2:  # Network appeared on more than 2 channels
+            ssid = history[0]['ssid']
+            reason = f"Network channel hopping detected ({len(unique_channels)} channels)"
+            
+            # Check if already reported
+            if not any(s['bssid'] == bssid and s['reason'] == reason for s in suspicious_activity):
+                suspicious_activity.append({
+                    "bssid": bssid, 
+                    "ssid": ssid,
+                    "reason": reason,
+                    "confidence": 0.8,  # Base confidence level
+                    "time": datetime.now().strftime('%H:%M:%S')
+                })
+                logger.warning(f"Channel hopping: {ssid} ({bssid}) on channels {unique_channels}")
+
+def check_encryption_mismatch():
+    """Detect when there are networks with the same SSID but different encryption settings"""
+    global ap_data, suspicious_activity
+    
+    # Group networks by SSID
+    networks_by_ssid = defaultdict(list)
+    for bssid, ap in ap_data.items():
+        ssid = ap['ssid']
+        if ssid != "Hidden":  # Skip hidden networks
+            networks_by_ssid[ssid].append((bssid, ap))
+    
+    # Check for mixed encryption within same SSID
+    for ssid, networks in networks_by_ssid.items():
+        if len(networks) > 1:  # More than one network with this SSID
+            encrypted = []
+            unencrypted = []
+            
+            for bssid, ap in networks:
+                if ap['encrypted']:
+                    encrypted.append(bssid)
+                else:
+                    unencrypted.append(bssid)
+            
+            # If we have both encrypted and unencrypted networks with same SSID
+            if encrypted and unencrypted:
+                for bssid in unencrypted:
+                    reason = f"Open network with same name as encrypted network"
+                    
+                    # Skip if in false positives
+                    if f"{bssid}:{reason}" in false_positives:
+                        continue
+                        
+                    # Check if already reported
+                    if not any(s['bssid'] == bssid and s['reason'] == reason for s in suspicious_activity):
+                        suspicious_activity.append({
+                            "bssid": bssid, 
+                            "ssid": ssid,
+                            "reason": reason,
+                            "confidence": 0.9,  # High confidence level
+                            "time": datetime.now().strftime('%H:%M:%S')
+                        })
+                        logger.warning(f"Potential evil twin: Open {ssid} ({bssid}) when encrypted version exists")
+
+def check_suspicious_networks():
+    """Check for suspicious network characteristics"""
+    global ap_data, suspicious_activity, known_networks
+    
+    suspicious_names = ["free", "wifi", "public", "guest", "airport", "hotspot", "open"]
+    
+    for bssid, ap in ap_data.items():
+        ssid = ap['ssid']
+        
+        # Skip if already reported or in false positives
+        already_reported = any(s['bssid'] == bssid for s in suspicious_activity)
+        if already_reported:
+            continue
+        
+        # Check for evil twins (same SSID as known network but different BSSID)
+        if ssid in known_networks and known_networks[ssid]['bssid'] != bssid:
+            key = f"{bssid}:evil_twin"
+            if key not in false_positives:
+                suspicious_activity.append({
+                    "bssid": bssid, 
+                    "ssid": ssid,
+                    "reason": "SSID matches trusted network but BSSID is different",
+                    "confidence": 0.85,  # High confidence level
+                    "time": datetime.now().strftime('%H:%M:%S')
+                })
+                logger.warning(f"Potential evil twin: {ssid} ({bssid})")
+        
+        # Check for open networks with suspicious names
+        elif not ap['encrypted'] and any(name in ssid.lower() for name in suspicious_names):
+            key = f"{bssid}:suspicious_name"
+            if key not in false_positives:
+                suspicious_activity.append({
+                    "bssid": bssid, 
+                    "ssid": ssid,
+                    "reason": "Unencrypted network with suspicious name",
+                    "confidence": 0.7,  # Medium confidence level
+                    "time": datetime.now().strftime('%H:%M:%S')
+                })
+                logger.warning(f"Suspicious open network: {ssid}")
+        
+        # Check for very strong signal (could be close/targeted)
+        elif ap['signal'] != 'N/A' and isinstance(ap['signal'], (int, float)) and ap['signal'] > -30:
+            key = f"{bssid}:strong_signal"
+            if key not in false_positives:
+                suspicious_activity.append({
+                    "bssid": bssid, 
+                    "ssid": ssid,
+                    "reason": f"Unusually strong signal strength: {ap['signal']} dBm",
+                    "confidence": 0.6,  # Lower confidence level
+                    "time": datetime.now().strftime('%H:%M:%S')
+                })
+                logger.warning(f"Very strong signal: {ssid} ({ap['signal']} dBm)")
+
+def check_deauth_attacks():
+    """Check for deauthentication attacks"""
+    global deauth_events, suspicious_activity
+    
+    # Count deauths by source in the last 30 seconds
+    now = datetime.now()
+    recent_deauths = defaultdict(int)
+    targets = defaultdict(list)
+    
+    for event in deauth_events:
+        if (now - event['time']).total_seconds() < 30:
+            recent_deauths[event['src']] += 1
+            if event['dst'] not in targets[event['src']]:
+                targets[event['src']].append(event['dst'])
+    
+    # Alert on sources with many deauths
+    for src, count in recent_deauths.items():
+        if count > 10:  # Threshold for alert
+            reason = f"Deauthentication attack detected ({count} frames in 30s)"
+            target_count = len(targets[src])
+            
+            # Calculate confidence based on deauth count and number of targets
+            confidence = min(0.5 + (count / 20) + (target_count / 10), 0.95)
+            
+            key = f"{src}:deauth"
+            if key not in false_positives:
+                # Check if already reported with same reason
+                if not any(s.get('bssid') == src and s.get('reason') == reason for s in suspicious_activity):
+                    suspicious_activity.append({
+                        "bssid": src,
+                        "ssid": "Unknown",
+                        "reason": reason,
+                        "confidence": confidence,
+                        "targets": target_count,
+                        "time": datetime.now().strftime('%H:%M:%S')
+                    })
+                    logger.warning(f"Deauth attack from {src}: {count} frames in 30s to {target_count} targets")
+
+def packet_handler(pkt):
+    """Process captured packets to identify networks and attacks"""
+    global ap_data, deauth_events, ap_history
+    
+    now = datetime.now()
+    
+    # Process beacon frames (APs advertising themselves)
+    if pkt.haslayer(Dot11Beacon):
+        bssid = pkt[Dot11].addr2.lower()
+        ssid = pkt[Dot11Elt].info.decode('utf-8', errors='replace') if pkt[Dot11Elt].info else "Hidden"
+        
+        try:
+            channel = int(ord(pkt[Dot11Elt:3].info))
+        except:
+            channel = 0
+            
+        signal = pkt.dBm_AntSignal if hasattr(pkt, 'dBm_AntSignal') else "N/A"
+        
+        # Detect encryption
+        capability = pkt.sprintf("{Dot11Beacon:%Dot11Beacon.cap%}")
+        encrypted = 'privacy' in capability
+        
+        # Store AP data
+        ap_data[bssid] = {
+            'ssid': ssid,
+            'channel': channel,
+            'signal': signal,
+            'encrypted': encrypted,
+            'first_seen': ap_data.get(bssid, {}).get('first_seen', now),
+            'last_seen': now
+        }
+        
+        # Store historical data for analysis
+        ap_history[bssid].append({
+            'ssid': ssid,
+            'channel': channel,
+            'signal': signal,
+            'time': now
+        })
+    
+    # Process deauthentication frames (potential attacks)
+    elif pkt.haslayer(Dot11Deauth):
+        src = pkt[Dot11].addr2.lower() if pkt[Dot11].addr2 else "unknown"
+        dst = pkt[Dot11].addr1.lower() if pkt[Dot11].addr1 else "broadcast"
+        reason = pkt[Dot11Deauth].reason
+        
+        deauth_events.append({
+            'src': src,
+            'dst': dst,
+            'reason': reason,
+            'time': now
+        })
+        
+        # If we have too many events, remove the oldest ones
+        if len(deauth_events) > 1000:
+            deauth_events.pop(0)
+
+# AI FUNCTIONS
+def extract_features():
+    """Extract features from network data for AI analysis"""
+    global ap_data, deauth_events, ap_history
+    
+    features = []
+    
+    for bssid, ap in ap_data.items():
+        # Skip if not enough data
+        if bssid not in ap_history or len(ap_history[bssid]) < 3:
+            continue
+        
+        feature_dict = {}
+        
+        # Basic network features
+        feature_dict['encrypted'] = 1 if ap['encrypted'] else 0
+        feature_dict['hidden'] = 1 if ap['ssid'] == "Hidden" else 0
+        
+        # Signal strength features (if available)
+        if ap['signal'] != 'N/A' and isinstance(ap['signal'], (int, float)):
+            feature_dict['signal'] = ap['signal']
+        else:
+            feature_dict['signal'] = -80  # Default weak signal
+        
+        # Channel behavior
+        history = ap_history[bssid]
+        channels = [h['channel'] for h in history if h['channel'] != 0]
+        feature_dict['channel_changes'] = len(set(channels)) if channels else 0
+        
+        # Time features
+        feature_dict['uptime'] = (ap['last_seen'] - ap['first_seen']).total_seconds() / 60  # minutes
+        
+        # Deauth activity related to this AP
+        ap_deauths = sum(1 for event in deauth_events if event['src'] == bssid)
+        feature_dict['sent_deauths'] = ap_deauths
+        
+        # Convert to array and append
+        feature_array = [
+            feature_dict.get('encrypted', 0),
+            feature_dict.get('hidden', 0),
+            feature_dict.get('signal', -80),
+            feature_dict.get('channel_changes', 0),
+            feature_dict.get('uptime', 0),
+            feature_dict.get('sent_deauths', 0)
+        ]
+        features.append((bssid, feature_array))
+    
+    return features
+
+def load_ai_model():
+    """Load trained model if available, otherwise initialize a new one"""
+    global model, scaler, training_data
+    
+    # Try to load saved model
+    try:
+        if os.path.exists(MODEL_FILE) and os.path.exists(SCALER_FILE):
+            model = joblib.load(MODEL_FILE)
+            scaler = joblib.load(SCALER_FILE)
+            logger.info("Loaded saved AI model")
+            
+            # Load training data if available
+            if os.path.exists(TRAINING_DATA_FILE):
+                with open(TRAINING_DATA_FILE, 'r') as f:
+                    training_data = json.load(f)
+                logger.info(f"Loaded {len(training_data['features'])} training examples")
+            
+            return True
+    except Exception as e:
+        logger.error(f"Error loading model: {e}")
+    
+    # Initialize new model if loading failed
+    try:
+        model = RandomForestClassifier(n_estimators=50, random_state=42)
+        scaler = StandardScaler()
+        logger.info("Initialized new AI model")
+        
+        # Try to pre-train with minimal data if we don't have real training data
+        if not training_data['features']:
+            # Create some example data (very basic)
+            X = [
+                # Normal networks (encrypted, not hidden, normal signal, few channel changes, longer uptime, few deauths)
+                [1, 0, -65, 1, 120, 0],
+                [1, 0, -70, 1, 60, 0],
+                [1, 0, -55, 1, 240, 0],
+                
+                # Suspicious networks (mix of features indicating possible attacks)
+                [0, 0, -30, 5, 2, 50],  # Open, strong signal, channel hopping, new, many deauths
+                [0, 1, -40, 3, 5, 30],  # Open, hidden, strong signal, some hopping, new, many deauths
+                [1, 0, -45, 4, 2, 20]   # Encrypted but suspicious behavior
+            ]
+            
+            y = [0, 0, 0, 1, 1, 1]  # 0 = normal, 1 = suspicious
+            
+            # Save this baseline training data
+            training_data['features'] = X
+            training_data['labels'] = y
+            
+            # Scale features
+            X_scaled = scaler.fit_transform(X)
+            
+            # Train model
+            model.fit(X_scaled, y)
+            logger.info("Pre-trained model with baseline data")
+            
+            # Save model and data
+            save_ai_model()
+        
+        return True
+    except Exception as e:
+        logger.error(f"Failed to initialize model: {e}")
+        return False
+
+def save_ai_model():
+    """Save the trained model and scaler"""
+    global model, scaler, training_data
+    
+    try:
+        joblib.dump(model, MODEL_FILE)
+        joblib.dump(scaler, SCALER_FILE)
+        
+        with open(TRAINING_DATA_FILE, 'w') as f:
+            json.dump(training_data, f)
+            
+        logger.info("Saved AI model and training data")
+        return True
+    except Exception as e:
+        logger.error(f"Failed to save model: {e}")
+        return False
+
+def retrain_model():
+    """Retrain the model with updated training data"""
+    global model, scaler, training_data
+    
+    if not training_data['features'] or len(training_data['features']) < 5:
+        logger.info("Not enough training data to retrain model")
+        return False
+    
+    try:
+        X = training_data['features']
+        y = training_data['labels']
+        
+        # Scale features
+        X_scaled = scaler.fit_transform(X)
+        
+        # Train model
+        model.fit(X_scaled, y)
+        
+        # Save model
+        save_ai_model()
+        
+        logger.info(f"Retrained model with {len(X)} examples")
+        return True
+    except Exception as e:
+        logger.error(f"Failed to retrain model: {e}")
+        return False
+
+def run_ai_detection():
+    """Run AI-based detection on current network data"""
+    global model, scaler, ap_data, suspicious_activity
+    
+    if not model or not scaler:
+        logger.warning("AI model not initialized")
+        return
+    
+    try:
+        # Extract features
+        network_features = extract_features()
+        
+        # Skip if no features
+        if not network_features:
+            return
+        
+        # Prepare data
+        X = [f[1] for f in network_features]
+        bssids = [f[0] for f in network_features]
+        
+        # Scale features
+        X_scaled = scaler.transform(X)
+        
+        # Get predictions and probabilities
+        predictions = model.predict(X_scaled)
+        probabilities = model.predict_proba(X_scaled)
+        
+        # Process results
+        for i, (bssid, prediction) in enumerate(zip(bssids, predictions)):
+            if prediction == 1:  # Suspicious
+                # Get network info
+                ap = ap_data.get(bssid, {})
+                ssid = ap.get('ssid', 'Unknown')
+                
+                # Get confidence (probability of class 1)
+                confidence = round(probabilities[i][1], 2)
+                
+                # Skip if already reported or in false positives
+                already_reported = any(s['bssid'] == bssid and s.get('ai_detected', False) for s in suspicious_activity)
+                if already_reported or f"{bssid}:ai_detected" in false_positives:
+                    continue
+                
+                # Only report if confidence is high enough
+                if confidence >= 0.7:
+                    suspicious_activity.append({
+                        "bssid": bssid,
+                        "ssid": ssid,
+                        "reason": f"AI Detection: Suspicious behavior pattern",
+                        "confidence": confidence,
+                        "ai_detected": True,
+                        "time": datetime.now().strftime('%H:%M:%S')
+                    })
+                    logger.warning(f"AI Detection: {ssid} ({bssid}) identified as suspicious with {confidence:.2f} confidence")
+        
+    except Exception as e:
+        logger.error(f"Error in AI detection: {e}")
+
+def start_monitoring(iface):
+    """Start monitoring for networks and attacks"""
+    global active_monitoring
+    
+    active_monitoring = True
+    
+    # Start channel hopper thread
+    hopper = threading.Thread(target=channel_hopper, args=(iface,))
+    hopper.daemon = True
+    hopper.start()
+    
+    # Initialize AI if available
+    ai_enabled = False
+    if AI_AVAILABLE:
+        ai_enabled = load_ai_model()
+    
+    # Start analyzer thread
+    def analyzer():
+        ai_interval = 0
+        while active_monitoring:
+            # Regular detection methods
+            detect_channel_anomalies()
+            check_encryption_mismatch()
+            check_suspicious_networks()
+            check_deauth_attacks()
+            
+            # AI detection (less frequently)
+            ai_interval += 1
+            if AI_AVAILABLE and ai_enabled and ai_interval >= 10:  # Run AI every ~50 seconds
+                run_ai_detection()
+                ai_interval = 0
+                
+            # Cleanup old detections
+            cleanup_old_detections()
+                
+            time.sleep(5)  # Check every 5 seconds
+    
+    analyzer_thread = threading.Thread(target=analyzer)
+    analyzer_thread.daemon = True
+    analyzer_thread.start()
+    
+    # Start packet sniffer
+    logger.info(f"Starting monitoring on {iface}...")
+    try:
+        sniff(iface=iface, prn=packet_handler, store=0)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        active_monitoring = False
+        hopper.join(1)
+
+def cleanup_old_detections():
+    """Remove old detections from the list"""
+    global suspicious_activity
+    
+    now = datetime.now()
+    new_list = []
+    
+    for item in suspicious_activity:
+        # Skip if no time field
+        if 'time' not in item:
+            new_list.append(item)
+            continue
+            
+        try:
+            detection_time = datetime.strptime(item['time'], '%H:%M:%S')
+            detection_time = detection_time.replace(year=now.year, month=now.month, day=now.day)
+            
+            # If the detection is from yesterday (time is greater than now), adjust the day
+            if detection_time > now:
+                detection_time = detection_time.replace(day=now.day-1)
+                
+            # Keep if less than 15 minutes old
+            if (now - detection_time).total_seconds() < 900:
+                new_list.append(item)
+        except:
+            # If we can't parse the time, keep it
+            new_list.append(item)
+    
+    suspicious_activity = new_list
+
+# DASHBOARD HTML TEMPLATE
+DASHBOARD_HTML = """
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Wi-Fi Defense Dashboard</title>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <style>
+        body {
+            font-family: 'Segoe UI', Arial, sans-serif;
+            margin: 0;
+            padding: 0;
+            background-color: #f4f4f4;
+            color: #333;
+        }
+        .container {
+            width: 90%;
+            margin: auto;
+            padding: 20px;
+        }
+        .header {
+            background-color: #2c3e50;
+            color: white;
+            padding: 15px;
+            text-align: center;
+            border-radius: 5px 5px 0 0;
+        }
+        .section {
+            background-color: white;
+            padding: 15px;
+            margin-bottom: 20px;
+            border-radius: 5px;
+            box-shadow: 0 2px 4px rgba(0,0,0,0.1);
+        }
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            margin-top: 10px;
+        }
+        table, th, td {
+            border: 1px solid #ddd;
+        }
+        th, td {
+            padding: 12px;
+            text-align: left;
+        }
+        th {
+            background-color: #f2f2f2;
+        }
+        .alert {
+            background-color: #f8d7da;
+            color: #721c24;
+            padding: 10px;
+            border-radius: 5px;
+            margin-bottom: 10px;
+            position: relative;
+        }
+        .alert-buttons {
+            position: absolute;
+            right: 10px;
+            top: 10px;
+        }
+        .alert-high {
+            background-color: #f8d7da;
+            border-left: 5px solid #dc3545;
+        }
+        .alert-medium {
+            background-color: #fff3cd;
+            border-left: 5px solid #ffc107;
+        }
+        .alert-low {
+            background-color: #d1ecf1;
+            border-left: 5px solid #17a2b8;
+        }
+        .secure {
+            color: green;
+            font-weight: bold;
+        }
+        .insecure {
+            color: red;
+            font-weight: bold;
+        }
+        .btn {
+            padding: 5px 10px;
+            border: none;
+            border-radius: 3px;
+            cursor: pointer;
+            font-size: 12px;
+            margin-left: 5px;
+        }
+        .btn-ignore {
+            background-color: #6c757d;
+            color: white;
+        }
+        .btn-confirm {
+            background-color: #dc3545;
+            color: white;
+        }
+        .refresh-btn {
+            background-color: #4CAF50;
+            border: none;
+            color: white;
+            padding: 10px 20px;
+            text-align: center;
+            text-decoration: none;
+            display: inline-block;
+            font-size: 16px;
+            margin: 10px 2px;
+            cursor: pointer;
+            border-radius: 5px;
+        }
+        .stats {
+            display: flex;
+            justify-content: space-between;
+        }
+        .stat-box {
+            background-color: #e9ecef;
+            padding: 15px;
+            border-radius: 5px;
+            width: 23%;
+            text-align: center;
+        }
+        .stat-box h3 {
+            margin-top: 0;
+        }
+        .stat-value {
+            font-size: 24px;
+            font-weight: bold;
+        }
+        .confidence-meter {
+            height: 6px;
+            width: 100%;
+            background-color: #e9ecef;
+            border-radius: 3px;
+            margin-top: 5px;
+        }
+        .confidence-level {
+            height: 100%;
+            border-radius: 3px;
+        }
+        .high-confidence {
+            background-color: #dc3545;
+        }
+        .medium-confidence {
+            background-color: #ffc107;
+        }
+        .low-confidence {
+            background-color: #17a2b8;
+        }
+        .ai-badge {
+            background-color: #6f42c1;
+            color: white;
+            border-radius: 12px;
+            padding: 2px 8px;
+            font-size: 11px;
+            font-weight: bold;
+            margin-left: 5px;
+        }
+        .tabs {
+            display: flex;
+            margin-bottom: 15px;
+        }
+        .tab {
+            padding: 10px 20px;
+            cursor: pointer;
+            border: 1px solid #ddd;
+            background-color: #f8f9fa;
+            border-radius: 5px 5px 0 0;
+            margin-right: 5px;
+        }
+        .tab.active {
+            background-color: white;
+            border-bottom: none;
+            }
+        .tab-content {
+            display: none;
+        }
+        .tab-content.active {
+            display: block;
+        }
+        .ai-info {
+            background-color: #e9ecef;
+            padding: 10px;
+            border-radius: 5px;
+            margin-top: 10px;
+            font-size: 14px;
+        }
+        .visualizer {
+            margin-top: 20px;
+            height: 400px;
+            border: 1px solid #ddd;
+            border-radius: 5px;
+            position: relative;
+            overflow: hidden;
+            background-color: #f8f9fa;
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <div class="header">
+            <h1>Wi-Fi Defense Dashboard with AI</h1>
+            <p>Real-time monitoring and threat detection</p>
+        </div>
+        
+        <div class="section">
+            <h2>Detection Status</h2>
+            <div class="stats">
+                <div class="stat-box">
+                    <h3>Interface</h3>
+                    <div class="stat-value" id="interface-name">-</div>
+                </div>
+                <div class="stat-box">
+                    <h3>Networks</h3>
+                    <div class="stat-value" id="network-count">0</div>
+                </div>
+                <div class="stat-box">
+                    <h3>Threats</h3>
+                    <div class="stat-value" id="suspicious-count">0</div>
+                </div>
+                <div class="stat-box">
+                    <h3>AI Status</h3>
+                    <div class="stat-value" id="ai-status">-</div>
+                </div>
+            </div>
+            <div style="text-align: center; margin-top: 15px;">
+                <button class="refresh-btn" onclick="refreshData()">Refresh Data</button>
+            </div>
+        </div>
+        
+        <div class="section">
+            <h2>Suspicious Activity</h2>
+            <div class="tabs">
+                <div class="tab active" onclick="showTab('threats')">Detected Threats</div>
+                <div class="tab" onclick="showTab('visualizer')">Network Visualizer</div>
+                <div class="tab" onclick="showTab('ai-analytics')">AI Analytics</div>
+            </div>
+            
+            <div id="threats" class="tab-content active">
+                <div id="suspicious-container"></div>
+            </div>
+            
+            <div id="visualizer" class="tab-content">
+                <div class="visualizer">
+                    <canvas id="network-visualizer" width="800" height="400"></canvas>
+                </div>
+                <div class="ai-info">
+                    <p>The network visualizer shows relationships between detected networks. Strong signals and suspicious networks appear larger. Lines between nodes indicate potential relationships or conflicts.</p>
+                </div>
+            </div>
+            
+            <div id="ai-analytics" class="tab-content">
+                <h3>AI Learning Status</h3>
+                <div id="ai-learning-info">
+                    <p>Training examples: <span id="training-count">0</span></p>
+                    <p>Model confidence: <span id="model-confidence">N/A</span></p>
+                    <p>Last retrained: <span id="last-trained">Never</span></p>
+                </div>
+                <h3>Feature Importance</h3>
+                <div id="feature-importance">
+                    <p>AI uses the following features to detect suspicious networks:</p>
+                    <ul>
+                        <li>Encryption status</li>
+                        <li>Signal strength patterns</li>
+                        <li>Channel hopping behavior</li>
+                        <li>Network appearance time</li>
+                        <li>Deauthentication activity</li>
+                    </ul>
+                </div>
+                <button class="refresh-btn" onclick="retrainAI()">Retrain AI Model</button>
+            </div>
+        </div>
+        
+        <div class="section">
+            <h2>Detected Networks</h2>
+            <table id="networks-table">
+                <tr>
+                    <th>SSID</th>
+                    <th>BSSID</th>
+                    <th>Channel</th>
+                    <th>Signal</th>
+                    <th>Security</th>
+                    <th>Actions</th>
+                </tr>
+                <tbody id="networks-body">
+                    <tr><td colspan="6">No networks detected yet...</td></tr>
+                </tbody>
+            </table>
+        </div>
+        
+        <div class="section">
+            <h2>Deauthentication Events</h2>
+            <table id="deauth-table">
+                <tr>
+                    <th>Source</th>
+                    <th>Target</th>
+                    <th>Reason</th>
+                    <th>Time</th>
+                </tr>
+                <tbody id="deauth-body">
+                    <tr><td colspan="4">No deauthentication events detected...</td></tr>
+                </tbody>
+            </table>
+        </div>
+        
+        
+    </div>
+    
+    <script>
+        // Tab functionality
+        function showTab(tabId) {
+            // Hide all tabs
+            document.querySelectorAll('.tab-content').forEach(tab => {
+                tab.classList.remove('active');
+            });
+            
+            // Show selected tab
+            document.getElementById(tabId).classList.add('active');
+            
+            // Update active tab indicator
+            document.querySelectorAll('.tab').forEach(tab => {
+                tab.classList.remove('active');
+            });
+            
+            // Find the tab that was clicked
+            document.querySelectorAll('.tab').forEach(tab => {
+                if(tab.innerText.toLowerCase().includes(tabId.replace('-', ' '))) {
+                    tab.classList.add('active');
+                }
+            });
+            
+            // If showing visualizer, initialize it
+            if(tabId === 'visualizer') {
+                initializeVisualizer();
+            }
+        }
+        
+        // Get dashboard data
+        function refreshData() {
+            fetch('/api/dashboard')
+                .then(response => response.json())
+                .then(data => {
+                    document.getElementById('interface-name').textContent = data.interface;
+                    document.getElementById('network-count').textContent = data.network_count;
+                    document.getElementById('suspicious-count').textContent = data.suspicious_count;
+                    document.getElementById('ai-status').textContent = data.ai_enabled ? "Active" : "Disabled";
+                    
+                    if(data.ai_enabled) {
+                        document.getElementById('training-count').textContent = data.training_count || "0";
+                        document.getElementById('model-confidence').textContent = data.model_confidence || "N/A";
+                        document.getElementById('last-trained').textContent = data.last_trained || "Never";
+                    }
+                    
+                    // Update suspicious activity
+                    const suspiciousContainer = document.getElementById('suspicious-container');
+                    suspiciousContainer.innerHTML = '';
+                    
+                    if (data.suspicious.length === 0) {
+                        suspiciousContainer.innerHTML = '<p>No suspicious activity detected</p>';
+                    } else {
+                        data.suspicious.forEach(item => {
+                            // Determine alert level based on confidence
+                            let alertClass = 'alert-medium';
+                            let confidenceClass = 'medium-confidence';
+                            
+                            if(item.confidence >= 0.8) {
+                                alertClass = 'alert-high';
+                                confidenceClass = 'high-confidence';
+                            } else if(item.confidence < 0.6) {
+                                alertClass = 'alert-low';
+                                confidenceClass = 'low-confidence';
+                            }
+                            
+                            const alert = document.createElement('div');
+                            alert.className = `alert ${alertClass}`;
+                            alert.innerHTML = `
+                                <strong>${item.ssid}</strong> (${item.bssid})
+                                ${item.ai_detected ? '<span class="ai-badge">AI</span>' : ''}
+                                <br>${item.reason}
+                                <div class="confidence-meter">
+                                    <div class="confidence-level ${confidenceClass}" style="width: ${item.confidence * 100}%"></div>
+                                </div>
+                                <div class="alert-buttons">
+                                    <button class="btn btn-ignore" onclick="markFalsePositive('${item.bssid}', '${item.reason.replace(/'/g, "\\'")}')">Ignore</button>
+                                    <button class="btn btn-confirm" onclick="confirmAttack('${item.bssid}', '${item.reason.replace(/'/g, "\\'")}')">Confirm</button>
+                                </div>
+                            `;
+                            suspiciousContainer.appendChild(alert);
+                        });
+                    }
+                    
+                    // Update networks table
+                    const networksBody = document.getElementById('networks-body');
+                    networksBody.innerHTML = '';
+                    
+                    if (Object.keys(data.networks).length === 0) {
+                        networksBody.innerHTML = '<tr><td colspan="6">No networks detected yet...</td></tr>';
+                    } else {
+                        Object.entries(data.networks).forEach(([bssid, ap]) => {
+                            const row = document.createElement('tr');
+                            row.innerHTML = `
+                                <td>${ap.ssid}</td>
+                                <td>${bssid}</td>
+                                <td>${ap.channel}</td>
+                                <td>${ap.signal}</td>
+                                <td class="${ap.encrypted ? 'secure' : 'insecure'}">
+                                    ${ap.encrypted ? 'Encrypted 🔒' : 'OPEN ⚠'}
+                                </td>
+                                <td>
+                                    <button class="btn" onclick="trustNetwork('${ap.ssid}', '${bssid}')">Trust</button>
+                                </td>
+                            `;
+                            networksBody.appendChild(row);
+                        });
+                    }
+                    
+                    // Update deauth table
+                    const deauthBody = document.getElementById('deauth-body');
+                    deauthBody.innerHTML = '';
+                    
+                    if (data.deauth_events.length === 0) {
+                        deauthBody.innerHTML = '<tr><td colspan="4">No deauthentication events detected...</td></tr>';
+                    } else {
+                        data.deauth_events.forEach(event => {
+                            const row = document.createElement('tr');
+                            row.innerHTML = `
+                                <td>${event.src}</td>
+                                <td>${event.dst}</td>
+                                <td>${event.reason}</td>
+                                <td>${event.time}</td>
+                            `;
+                            deauthBody.appendChild(row);
+                        });
+                    }
+                    
+                    // Update visualizer if active
+                    if(document.getElementById('visualizer').classList.contains('active')) {
+                        updateVisualizer(data.networks, data.suspicious);
+                    }
+                })
+                .catch(error => console.error('Error fetching data:', error));
+        }
+        
+        // Mark as false positive
+        function markFalsePositive(bssid, reason) {
+            fetch(`/api/false_positive/${bssid}/${encodeURIComponent(reason)}`)
+                .then(response => response.json())
+                .then(data => {
+                    if(data.status === 'success') {
+                        refreshData();
+                    }
+                })
+                .catch(error => console.error('Error marking false positive:', error));
+        }
+        
+        // Confirm attack
+        function confirmAttack(bssid, reason) {
+            fetch(`/api/confirm_attack/${bssid}/${encodeURIComponent(reason)}`)
+                .then(response => response.json())
+                .then(data => {
+                    if(data.status === 'success') {
+                        refreshData();
+                    }
+                })
+                .catch(error => console.error('Error confirming attack:', error));
+        }
+        
+        // Trust network
+        function trustNetwork(ssid, bssid) {
+            fetch(`/api/trust/${encodeURIComponent(ssid)}/${bssid}`)
+                .then(response => response.json())
+                .then(data => {
+                    if(data.status === 'success') {
+                        refreshData();
+                    }
+                })
+                .catch(error => console.error('Error trusting network:', error));
+        }
+        
+        // Retrain AI
+        function retrainAI() {
+            fetch('/api/retrain')
+                .then(response => response.json())
+                .then(data => {
+                    if(data.status === 'success') {
+                        alert('AI model retrained successfully!');
+                        refreshData();
+                    } else {
+                        alert('Not enough data to retrain the model yet.');
+                    }
+                })
+                .catch(error => console.error('Error retraining model:', error));
+        }
+        
+        // Simple network visualizer
+        function initializeVisualizer() {
+            const canvas = document.getElementById('network-visualizer');
+            if(!canvas) return;
+            
+            const ctx = canvas.getContext('2d');
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            ctx.font = '12px Arial';
+            ctx.fillStyle = '#333';
+            ctx.textAlign = 'center';
+            ctx.fillText('Loading network visualization...', canvas.width/2, canvas.height/2);
+        }
+        
+        function updateVisualizer(networks, suspicious) {
+            const canvas = document.getElementById('network-visualizer');
+            if(!canvas) return;
+            
+            const ctx = canvas.getContext('2d');
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            
+            // No data case
+            if(Object.keys(networks).length === 0) {
+                ctx.font = '14px Arial';
+                ctx.fillStyle = '#333';
+                ctx.textAlign = 'center';
+                ctx.fillText('No network data available for visualization', canvas.width/2, canvas.height/2);
+                return;
+            }
+            
+            // Convert networks to nodes
+            const nodes = [];
+            const suspiciousMac = suspicious.map(s => s.bssid);
+            
+            Object.entries(networks).forEach(([bssid, ap], index) => {
+                const isSuspicious = suspiciousMac.includes(bssid);
+                
+                // Calculate position (simple circle layout)
+                const angle = (index / Object.keys(networks).length) * Math.PI * 2;
+                const radius = Math.min(canvas.width, canvas.height) * 0.4;
+                const x = canvas.width/2 + Math.cos(angle) * radius;
+                const y = canvas.height/2 + Math.sin(angle) * radius;
+                
+                // Calculate node size based on signal strength if available
+                let size = 10;
+                if(ap.signal !== 'N/A' && typeof ap.signal === 'number') {
+                    // Convert dBm (-30 to -90) to size (20 to 5)
+                    size = Math.max(5, Math.min(20, 20 - ((ap.signal + 30) / -60) * 15));
+                }
+                
+                // Add node
+                nodes.push({
+                    bssid,
+                    ssid: ap.ssid,
+                    x,
+                    y,
+                    size: isSuspicious ? size * 1.5 : size,
+                    color: isSuspicious ? '#dc3545' : (ap.encrypted ? '#28a745' : '#ffc107')
+                });
+            });
+            
+            // Draw connections between similar SSIDs
+            ctx.strokeStyle = '#adb5bd';
+            ctx.lineWidth = 1;
+            
+            // Group by SSID to find potential twins
+            const ssidGroups = {};
+            nodes.forEach(node => {
+                if(node.ssid !== 'Hidden') {
+                    if(!ssidGroups[node.ssid]) ssidGroups[node.ssid] = [];
+                    ssidGroups[node.ssid].push(node);
+                }
+            });
+            
+            // Draw connections for nodes with the same SSID
+            Object.values(ssidGroups).forEach(group => {
+                if(group.length > 1) {
+                    for(let i = 0; i < group.length; i++) {
+                        for(let j = i+1; j < group.length; j++) {
+                            ctx.beginPath();
+                            ctx.moveTo(group[i].x, group[i].y);
+                            ctx.lineTo(group[j].x, group[j].y);
+                            ctx.stroke();
+                        }
+                    }
+                }
+            });
+            
+            // Draw nodes
+            nodes.forEach(node => {
+                // Draw circle
+                ctx.beginPath();
+                ctx.arc(node.x, node.y, node.size, 0, Math.PI * 2);
+                ctx.fillStyle = node.color;
+                ctx.fill();
+                
+                // Draw label
+                ctx.font = '12px Arial';
+                ctx.fillStyle = '#333';
+                ctx.textAlign = 'center';
+                ctx.fillText(node.ssid, node.x, node.y + node.size + 15);
+            });
+        }
+        
+        // Auto-refresh every 5 seconds
+        refreshData();
+        setInterval(refreshData, 5000);
+    </script>
+</body>
+</html>
+"""
+
+# FLASK ROUTES
+@app.route('/')
+def dashboard():
+    return render_template_string(DASHBOARD_HTML)
+
+@app.route('/api/dashboard')
+def api_dashboard():
+    global ap_data, deauth_events, suspicious_activity, interface, training_data
+    
+    # Format deauth events for display
+    formatted_deauths = []
+    for event in deauth_events[-20:]:  # Get last 20 events
+        formatted_deauths.append({
+            'src': event['src'],
+            'dst': event['dst'],
+            'reason': event['reason'],
+            'time': event['time'].strftime('%H:%M:%S')
+        })
+    
+    # AI status
+    ai_enabled = AI_AVAILABLE and model is not None
+    training_count = len(training_data['labels']) if training_data else 0
+    
+    # Calculate model confidence based on training data size
+    model_confidence = "Low"
+    if training_count > 50:
+        model_confidence = "High"
+    elif training_count > 20:
+        model_confidence = "Medium"
+    
+    return jsonify({
+        'interface': interface,
+        'network_count': len(ap_data),
+        'suspicious_count': len(suspicious_activity),
+        'networks': ap_data,
+        'deauth_events': formatted_deauths,
+        'suspicious': suspicious_activity,
+        'ai_enabled': ai_enabled,
+        'training_count': training_count,
+        'model_confidence': model_confidence,
+        'last_trained': datetime.now().strftime('%Y-%m-%d %H:%M:%S') if ai_enabled else "Never"
+    })
+
+def trust_network(ssid, bssid):
+    """Add a network to trusted networks"""
+    global known_networks
+    known_networks[ssid] = {'bssid': bssid}
+    save_known_networks()
+    return True
+
+@app.route('/api/trust/<ssid>/<bssid>')
+def api_trust_network(ssid, bssid):
+    if trust_network(ssid, bssid):
+        return jsonify({'status': 'success'})
+    return jsonify({'status': 'error'})
+
+@app.route('/api/false_positive/<bssid>/<reason>')
+def api_false_positive(bssid, reason):
+    """Mark a detection as a false positive"""
+    global false_positives, suspicious_activity, training_data
+    
+    key = f"{bssid}:{reason}"
+    false_positives.add(key)
+    
+    # Add to training data as negative example if using AI
+    if AI_AVAILABLE and model is not None:
+        try:
+            # Find network features
+            for network, features in extract_features():
+                if network == bssid:
+                    # Add to training data as a negative example (not suspicious)
+                    training_data['features'].append(features)
+                    training_data['labels'].append(0)  # 0 = not suspicious
+                    save_ai_model()
+                    break
+        except Exception as e:
+            logger.error(f"Error adding false positive to training data: {e}")
+    
+    # Remove from suspicious activity list
+    suspicious_activity = [item for item in suspicious_activity if not (item['bssid'] == bssid and item['reason'] == reason)]
+    
+    return jsonify({'status': 'success'})
+
+@app.route('/api/confirm_attack/<bssid>/<reason>')
+def api_confirm_attack(bssid, reason):
+    """Confirm an attack detection"""
+    global confirmed_attacks, training_data
+    
+    key = f"{bssid}:{reason}"
+    confirmed_attacks.add(key)
+    
+    # Add to training data as positive example if using AI
+    if AI_AVAILABLE and model is not None:
+        try:
+            # Find network features
+            for network, features in extract_features():
+                if network == bssid:
+                    # Add to training data as a positive example (suspicious)
+                    training_data['features'].append(features)
+                    training_data['labels'].append(1)  # 1 = suspicious
+                    save_ai_model()
+                    break
+        except Exception as e:
+            logger.error(f"Error adding confirmed attack to training data: {e}")
+    
+    return jsonify({'status': 'success'})
+
+@app.route('/api/retrain')
+def api_retrain():
+    """Retrain the AI model"""
+    if not AI_AVAILABLE:
+        return jsonify({'status': 'error', 'message': 'AI features not available'})
+    
+    if retrain_model():
+        return jsonify({'status': 'success'})
+    else:
+        return jsonify({'status': 'error', 'message': 'Not enough training data'})
+
+# MAIN FUNCTION
+def main():
+    global interface, known_networks
+    
+    # Check if running as root
+    if os.geteuid() != 0:
+        print("This script must be run as root (sudo).")
+        sys.exit(1)
+    
+    # Get wireless interfaces
+    interfaces = get_wireless_interfaces()
+    if not interfaces:
+        print("No wireless interfaces found.")
+        sys.exit(1)
+    
+    # Select interface
+    if len(interfaces) == 1:
+        interface = interfaces[0]
+    else:
+        print("\nAvailable wireless interfaces:")
+        for i, iface in enumerate(interfaces):
+            print(f"{i+1}. {iface}")
+        
+        while True:
+            try:
+                choice = int(input("\nSelect interface number: ")) - 1
+                if 0 <= choice < len(interfaces):
+                    interface = interfaces[choice]
+                    break
+                else:
+                    print("Invalid choice.")
+            except ValueError:
+                print("Invalid input.")
+    
+    # Load known networks
+    known_networks = load_known_networks()
+    
+    # Set up signal handler for clean exit
+    def signal_handler(sig, frame):
+        global active_monitoring
+        print("\nShutting down...")
+        active_monitoring = False
+        restore_managed_mode(interface)
+        sys.exit(0)
+    
+    signal.signal(signal.SIGINT, signal_handler)
+    
+    # Set monitor mode
+    if not set_monitor_mode(interface):
+        print(f"Failed to set {interface} to monitor mode.")
+        sys.exit(1)
+    
+    # Check AI availability
+    ai_status = "AI features available and enabled" if AI_AVAILABLE else "AI features not available (install scikit-learn)"
+    print(f"\n{ai_status}")
+    
+    # Start monitoring in a separate thread
+    monitor_thread = threading.Thread(target=start_monitoring, args=(interface,))
+    monitor_thread.daemon = True
+    monitor_thread.start()
+    
+    # Start the web dashboard
+    print(f"\nStarting dashboard on http://127.0.0.1:5000")
+    print("Press Ctrl+C to exit")
+    app.run(host='0.0.0.0', port=5000)
+
+if __name__ == "__main__":
+    main()
